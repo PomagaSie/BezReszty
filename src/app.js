@@ -18,13 +18,20 @@ import { authenticateBankMail, ingestAuthenticatedMail } from './bank.js';
 import { recordRejectedBankMail, preserveQuarantinedBankMail } from './bank-quarantine.js';
 import { transientCutoff } from './retention.js';
 import { createPush, queueAdminPush, PushError } from './push.js';
+import { campaign as campaignFlow, organizer as organizerFlow, organizerDecisions, campaignLabels, acceptsDonations, acceptsDonationsSql, CAMPAIGN_PUBLIC, CAMPAIGN_LIVE, BANK_OWNER_VISIBLE_REASONS, sqlList, verificationBlockers, verificationBlockerLabels, canStartBankTest } from './states.js';
 
 export { verificationCode } from './domain.js';
 const sessionDuration = 1000 * 60 * 60 * 24 * 7;
 const safeEqual = (a, b) => typeof a === 'string' && typeof b === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const aggregate = `SELECT c.*, u.name organizer, u.verification_status, t.raised, t.supporters FROM campaigns c JOIN users u ON u.id=c.owner_id JOIN campaign_totals t ON t.campaign_id=c.id`;
-const available = () => `c.status='published' AND u.verification_status='verified' AND (c.deadline IS NULL OR c.deadline='' OR c.deadline >= '${todayWarsaw()}')`;
-const statuses = { draft: 'Szkic', pending: 'Czeka na publikację', published: 'Opublikowana', closed: 'Zakończona', rejected: 'Wymaga poprawy' };
+const available = () => acceptsDonationsSql(todayWarsaw());
+const statuses = campaignLabels;
+// Moves a campaign along its state machine in one atomic statement: the row only changes if it is still in a state that may
+// legally move to `to` (and belongs to `ownerId` when given), so two actors racing for the same campaign cannot both win.
+const moveCampaign = (db, id, to, { ownerId = null } = {}) => {
+  const sources = campaignFlow.sources(to);
+  return db.prepare(`UPDATE campaigns SET status=?,updated_at=? WHERE id=? AND status IN (${sqlList(sources)}) AND (? IS NULL OR owner_id=?)`).run(to, now(), id, ownerId, ownerId).changes > 0;
+};
 // Content hash of every static asset: changes on each deploy that touches CSS, JS, images or brand files,
 // so browsers fetch the new versions instead of serving a stale cached stylesheet next to new HTML.
 const assetVersion = (() => {
@@ -334,8 +341,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
     // allowlist also excludes legacy rows with an unverified account/recipient.
     const messages = db.prepare(`SELECT amount,title,reason,received_at FROM bank_messages
       WHERE owner_id=? AND status='quarantined' AND received_at>?
-      AND reason IN ('unknown_or_ambiguous_reference','amount_mismatch','owner_unverified_or_demo',
-        'notification_predates_intent','already_confirmed','verification_not_pending_or_stale')
+      AND reason IN (${sqlList(BANK_OWNER_VISIBLE_REASONS)})
       ORDER BY received_at DESC,id DESC LIMIT 51 OFFSET ?`).all(req.user.id, transientCutoff(), (page - 1) * 50);
     res.set('Cache-Control', 'no-store');
     res.render('unmatched-payments', { title: 'Niedopasowane wpłaty', messages: messages.slice(0, 50), hasNext: messages.length > 50, page });
@@ -356,7 +362,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
   app.post('/api/push/status', requireUserApi, readLimit, (req, res) => res.set('Cache-Control', 'no-store').json({ subscribed: push.isSubscribed(req.user.id, req.body?.endpoint) }));
   app.post('/api/push/unsubscribe', requireUserApi, pushLimit, (req, res) => res.set('Cache-Control', 'no-store').json({ removed: push.unsubscribe(req.user.id, req.body?.endpoint) }));
   app.post('/panel/weryfikacja', requireUser, limiter('bank-submit-user', 10, 15 * 60000, req => req.user.id), (req, res) => {
-    if (config.demo || ['verified', 'pending'].includes(req.user.verification_status)) return res.status(409).render('error', { title: 'Dane są zablokowane', message: 'Zmianę danych płatniczych uzgodnij z operatorem. Wymaga ponownej weryfikacji.' });
+    if (config.demo || !organizerFlow.can(req.user.verification_status, 'pending')) return res.status(409).render('error', { title: 'Dane są zablokowane', message: 'Zmianę danych płatniczych uzgodnij z operatorem. Wymaga ponownej weryfikacji.' });
     if (!req.user.email_verified) return formError(res, 'bank', new Error('Najpierw potwierdź adres e-mail.'), { values: req.body });
     try {
       const data = bankSchema.parse(req.body);
@@ -366,7 +372,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
     } catch (error) { formError(res, 'bank', error, { values: req.body }); }
   });
   app.post('/panel/weryfikacja/test', requireUser, limiter('bank-test-user', 10, 15 * 60000, req => req.user.id), (req, res) => {
-    if (config.demo || req.user.verification_status !== 'pending' || !req.user.email_verified || !req.user.iban || !req.user.phone || req.user.bank_notification_seen) return res.status(409).render('error', { title: 'Nie można uruchomić testu', message: 'Test wymaga potwierdzonego e-maila i zgłoszonych danych rachunku. Odebrany test czeka na decyzję operatora.' });
+    if (config.demo || !canStartBankTest(req.user)) return res.status(409).render('error', { title: 'Nie można uruchomić testu', message: 'Test wymaga potwierdzonego e-maila i zgłoszonych danych rachunku. Odebrany test czeka na decyzję operatora.' });
     let code;
     do { code = token(2).toUpperCase(); } while (code === verificationCode(req.user));
     db.prepare('UPDATE users SET verification_code=?,verification_started_at=? WHERE id=?').run(code, now(), req.user.id);
@@ -423,6 +429,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
       }
       if (req.body.action === 'submit' && req.user.verification_status !== 'verified') throw new Error('Przed zgłoszeniem zbiórki ukończ weryfikację organizatora. Szkic możesz zapisać już teraz.');
       const status = req.body.action === 'submit' ? 'pending' : 'draft';
+      if (campaign) campaignFlow.assert(campaign.status, status);
       const newlySubmitted = status === 'pending' && campaign?.status !== 'pending';
       const campaignId = id || randomUUID();
       if (id) {
@@ -437,21 +444,22 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
   }
   app.post('/panel/zbiorki/:id/zamknij', requireUser, (req, res) => {
     if (config.demo) return res.sendStatus(403);
-    db.prepare("UPDATE campaigns SET status='closed',updated_at=? WHERE id=? AND owner_id=?").run(now(), req.params.id, req.user.id);
-    audit(db, req.user.id, 'campaign_closed', req.params.id); res.redirect('/panel');
+    // Only a real change is recorded: closing twice, or someone else's campaign, leaves neither a write nor an audit entry.
+    if (moveCampaign(db, req.params.id, 'closed', { ownerId: req.user.id })) audit(db, req.user.id, 'campaign_closed', req.params.id);
+    res.redirect('/panel');
   });
 
   app.get('/zbiorka/:slug', (req, res) => {
     const campaign = campaignBySlug(req.params.slug);
     const isOwner = campaign && (req.user?.id === campaign.owner_id || req.user?.role === 'admin');
-    if (!campaign || (!['published', 'closed'].includes(campaign.status) && !isOwner) || (campaign.verification_status !== 'verified' && !isOwner)) return res.status(404).render('error', { title: 'Nie ma takiej zbiórki', message: 'Ta zbiórka nie jest dostępna. Zobacz inne dobre sprawy.' });
+    if (!campaign || (!CAMPAIGN_PUBLIC.includes(campaign.status) && !isOwner) || (campaign.verification_status !== 'verified' && !isOwner)) return res.status(404).render('error', { title: 'Nie ma takiej zbiórki', message: 'Ta zbiórka nie jest dostępna. Zobacz inne dobre sprawy.' });
     const donations = db.prepare("SELECT name,message,amount,confirmed_at FROM donations WHERE campaign_id=? AND status='confirmed' ORDER BY confirmed_at DESC LIMIT 30").all(campaign.id);
-    const canDonate = campaign.status === 'published' && campaign.verification_status === 'verified' && (!campaign.deadline || campaign.deadline >= todayWarsaw());
+    const canDonate = acceptsDonations(campaign, todayWarsaw());
     res.render('campaign', { title: campaign.title, campaign, donations, canDonate, isOwner, canonical: `${config.baseUrl}/zbiorka/${campaign.slug}` });
   });
   app.post('/zbiorka/:slug/wesprzyj', donationLimit, (req, res) => {
     const campaign = campaignBySlug(req.params.slug);
-    if (!campaign || campaign.status !== 'published' || campaign.verification_status !== 'verified' || (campaign.deadline && campaign.deadline < todayWarsaw())) return res.status(409).render('error', { title: 'Wpłaty są zamknięte', message: 'Ta zbiórka nie przyjmuje nowych wpłat.' });
+    if (!campaign || !acceptsDonations(campaign, todayWarsaw())) return res.status(409).render('error', { title: 'Wpłaty są zamknięte', message: 'Ta zbiórka nie przyjmuje nowych wpłat.' });
     if (config.demo || campaign.is_demo) return res.status(409).render('error', { title: 'To zbiórka pokazowa', message: 'Nie wykonuj przelewu. Demo pokazuje działanie aplikacji i nie zbiera pieniędzy.' });
     try {
       const amount = toCents(req.body.amount);
@@ -497,11 +505,15 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
     if (config.demo) return res.sendStatus(403);
     const user = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id);
     const action = req.body.action, note = String(req.body.note || '').trim().slice(0, 1000);
-    if (!user || !['verify','reject','suspend'].includes(action) || note.length < 10) return res.status(422).render('error', { title: 'Uzupełnij uzasadnienie', message: 'Wymagany jest opis przeprowadzonej weryfikacji lub przyczyny odmowy (minimum 10 znaków).' });
-    if (action === 'verify' && (!user.email_verified || !user.phone || !user.iban || !user.bank_notification_seen || !user.phone_identity_confirmed_at || user.verification_status !== 'pending')) return res.status(409).render('error', { title: 'Weryfikacja niekompletna', message: 'Potrzebne są potwierdzony e-mail, dane rachunku, podpisane powiadomienie z przelewu testowego oraz telefoniczne potwierdzenie zgodności imienia i nazwiska.' });
+    const decision = Object.hasOwn(organizerDecisions, action) ? organizerDecisions[action] : null;
+    if (!user || !decision || note.length < 10) return res.status(422).render('error', { title: 'Uzupełnij uzasadnienie', message: 'Wymagany jest opis przeprowadzonej weryfikacji lub przyczyny odmowy (minimum 10 znaków).' });
+    const blockers = decision === 'verified' ? verificationBlockers(user) : [];
+    if (blockers.length) return res.status(409).render('error', { title: 'Weryfikacja niekompletna', message: `Potrzebne są potwierdzony e-mail, dane rachunku, podpisane powiadomienie z przelewu testowego oraz telefoniczne potwierdzenie zgodności imienia i nazwiska. Brakuje: ${verificationBlockerLabels(blockers).join('; ')}.` });
+    if (!organizerFlow.can(user.verification_status, decision)) return res.sendStatus(409);
     transaction(db, () => {
-      db.prepare('UPDATE users SET verification_status=?,verification_note=?,verified_at=? WHERE id=?').run(action === 'verify' ? 'verified' : 'rejected', note, action === 'verify' ? now() : null, user.id);
-      if (action !== 'verify') db.prepare("UPDATE campaigns SET status='closed',updated_at=? WHERE owner_id=? AND status IN ('published','pending')").run(now(), user.id);
+      db.prepare('UPDATE users SET verification_status=?,verification_note=?,verified_at=? WHERE id=?').run(decision, note, decision === 'verified' ? now() : null, user.id);
+      // A suspended or refused organizer must not keep campaigns in front of donors or the operator.
+      if (decision !== 'verified') db.prepare(`UPDATE campaigns SET status='closed',updated_at=? WHERE owner_id=? AND status IN (${sqlList(CAMPAIGN_LIVE)})`).run(now(), user.id);
       audit(db, req.user.id, `organizer_${action}`, user.id, note);
     });
     res.redirect('/admin');
@@ -536,9 +548,10 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
   app.post('/admin/zbiorka/:id', requireAdmin, (req, res) => {
     if (config.demo) return res.sendStatus(403);
     const campaign = db.prepare('SELECT c.*,u.verification_status FROM campaigns c JOIN users u ON u.id=c.owner_id WHERE c.id=?').get(req.params.id);
-    if (!campaign || !['publish','reject'].includes(req.body.action) || campaign.status !== 'pending') return res.sendStatus(409);
-    if (req.body.action === 'publish' && campaign.verification_status !== 'verified') return res.sendStatus(409);
-    transaction(db, () => { db.prepare('UPDATE campaigns SET status=?,updated_at=? WHERE id=?').run(req.body.action === 'publish' ? 'published' : 'rejected', now(), campaign.id); audit(db, req.user.id, `campaign_${req.body.action}`, campaign.id); });
+    const target = req.body.action === 'publish' ? 'published' : req.body.action === 'reject' ? 'rejected' : null;
+    if (!campaign || !target || !campaignFlow.can(campaign.status, target)) return res.sendStatus(409);
+    if (target === 'published' && campaign.verification_status !== 'verified') return res.sendStatus(409);
+    transaction(db, () => { if (moveCampaign(db, campaign.id, target)) audit(db, req.user.id, `campaign_${req.body.action}`, campaign.id); });
     res.redirect('/admin');
   });
   app.use((req, res) => res.status(404).render('error', { title: 'Ta strona gdzieś się zapodziała', message: 'Sprawdź adres lub wróć do zbiórek.' }));

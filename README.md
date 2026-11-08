@@ -161,6 +161,8 @@ Limity żądań są przechowywane w SQLite i zachowują stan po restarcie. Logow
 
 Integracja nie ma dostępu do historii rachunku przez API banku. E-mail jest zdarzeniem ewidencyjnym, a nie bankowym potwierdzeniem rozrachunku. Niepasujące wpłaty wymagają wyjaśnienia z organizatorem i sprawdzenia bankowej historii. Automatyczny import obsługuje tylko rozpoznany format powiadomień Aliora i wymagany podpis DKIM; zmiana formatu lub domen podpisu może wymagać aktualizacji parsera. Szczegóły: [MAIL.md](docs/MAIL.md), [SECURITY.md](SECURITY.md).
 
+Statusy zbiórek, organizatorów, wpłat i wiadomości bankowych oraz pętle odpytywania mają jedno źródło prawdy w `src/states.js`; mapa maszyn stanów: [STATE-MACHINES.md](docs/STATE-MACHINES.md).
+
 Projekt jest niezależny od Alior Banku i operatora BLIK. Kod aplikacji i autorskie materiały marki są udostępnione na licencji [MIT](LICENSE).
 
 ## Wdrożenie na Wandę i automatyczna konfiguracja Workera

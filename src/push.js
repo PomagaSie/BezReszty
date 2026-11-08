@@ -96,16 +96,30 @@ export function encryptPayload(plaintext, p256dh, authSecret, { ephemeral = ephe
   return Buffer.concat([header, record]);
 }
 
+// What to do with one queued message after a delivery attempt. An outbox row lives through
+//   queued → (retry with back-off)* → removed,
+// and ends at the first of: delivered, dropped by the push service, out of attempts, or its subscription being gone.
+//   ok    → delivered, remove the row            gone → the browser unsubscribed: forget the subscription and its queue
+//   retry → back off 30 s, 1 min, 2 min … (max 15 min) until MAX_ATTEMPTS, then give up      drop → rejected for good, remove
+export function deliveryPlan(result, attempts) {
+  if (result === 'ok') return { action: 'remove', delivered: true };
+  if (result === 'gone') return { action: 'forget', delivered: false };
+  if (result === 'retry' && attempts + 1 < MAX_ATTEMPTS) return { action: 'retry', delivered: false, delayMs: Math.min(15 * 60000, 30000 * 2 ** attempts) };
+  return { action: 'remove', delivered: false };
+}
+
 // ---- Service ---------------------------------------------------------------------------------------------------------
 
 export function createPush(config, db, { fetchImpl = globalThis.fetch } = {}) {
-  let vapid = null, failed = false;
+  // Key lifecycle: 'unloaded' → 'ready' | 'failed'. A failure is final for this process, so a broken key is logged once
+  // instead of being retried on every request.
+  let keys = 'unloaded', vapid = null;
   // Without an encryption key (or in demo mode, which has no real accounts) the feature is simply absent.
   const enabled = () => {
-    if (config.demo || failed || !config.mfaEncryptionKey) return false;
-    if (vapid) return true;
-    try { vapid = loadVapid(db, config); return true; }
-    catch (error) { failed = true; console.error('Powiadomienia push wyłączone:', error.code || error.name); return false; }
+    if (config.demo || keys === 'failed' || !config.mfaEncryptionKey) return false;
+    if (keys === 'ready') return true;
+    try { vapid = loadVapid(db, config); keys = 'ready'; return true; }
+    catch (error) { keys = 'failed'; console.error('Powiadomienia push wyłączone:', error.code || error.name); return false; }
   };
   const subject = config.operatorEmail ? `mailto:${config.operatorEmail}` : config.baseUrl;
   const publicKey = () => enabled() ? vapid.publicKey : null;
@@ -161,12 +175,12 @@ export function createPush(config, db, { fetchImpl = globalThis.fetch } = {}) {
       WHERE o.next_attempt_at<=? ORDER BY o.id LIMIT 100`).all(current);
     for (let start = 0; start < rows.length; start += 10) {
       await Promise.all(rows.slice(start, start + 10).map(async row => {
-        const result = await deliver(row);
-        if (result === 'gone') db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(row.subscription_id); // cascades to its queue
-        else if (result === 'retry' && row.attempts + 1 < MAX_ATTEMPTS) db.prepare('UPDATE push_outbox SET attempts=attempts+1,next_attempt_at=? WHERE id=?').run(Date.now() + Math.min(15 * 60000, 30000 * 2 ** row.attempts), row.id);
+        const plan = deliveryPlan(await deliver(row), row.attempts);
+        if (plan.action === 'forget') db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(row.subscription_id); // cascades to its queue
+        else if (plan.action === 'retry') db.prepare('UPDATE push_outbox SET attempts=attempts+1,next_attempt_at=? WHERE id=?').run(Date.now() + plan.delayMs, row.id);
         else {
           db.prepare('DELETE FROM push_outbox WHERE id=?').run(row.id);
-          if (result === 'ok') db.prepare('UPDATE push_subscriptions SET last_success_at=? WHERE id=?').run(new Date().toISOString(), row.subscription_id);
+          if (plan.delivered) db.prepare('UPDATE push_subscriptions SET last_success_at=? WHERE id=?').run(new Date().toISOString(), row.subscription_id);
         }
       }));
     }

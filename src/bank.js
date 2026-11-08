@@ -6,6 +6,7 @@ import { signedMultipartSource } from './shared/bank-mail-mime.js';
 import { verificationCode, accountMatches, toCents, hash, titleHasCode, money } from './domain.js';
 import { now, transaction, audit } from './db.js';
 import { queuePush } from './push.js';
+import { donation as donationFlow } from './states.js';
 
 const clean = text => text.replace(/<[^>]*>/g, '').replace(/&nbsp;|&#160;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').trim();
 const signedHeaderNames = signature => (Array.isArray(signature.signingHeaders?.keys) ? signature.signingHeaders.keys : String(signature.signingHeaders?.keys || '').split(':')).map(value => value.toLowerCase().trim());
@@ -111,7 +112,7 @@ export function ingestAuthenticatedMail(db, config, event, { reprocessQuarantine
       else if (owner.verification_status !== 'verified' || donation.is_demo || config.demo) reason = 'owner_unverified_or_demo';
       else if (donation.amount !== parsed.amount) reason = 'amount_mismatch';
       else if (Date.parse(event.date) < Date.parse(donation.created_at) - 120000) reason = 'notification_predates_intent';
-      else if (donation.status === 'confirmed') reason = 'already_confirmed';
+      else if (!donationFlow.can(donation.status, 'confirmed')) reason = 'already_confirmed';
       else {
         db.prepare("UPDATE donations SET status='confirmed',confirmed_at=? WHERE id=? AND status='pending'").run(now(), donation.id);
         donationId = donation.id; outcome = 'matched';

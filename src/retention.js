@@ -1,6 +1,7 @@
 import { readdirSync, lstatSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { transaction } from './db.js';
+import { BANK_RETAINED, sqlList } from './states.js';
 
 export const transientRetentionDays = 30;
 export const transientCutoff = (current = Date.now()) => new Date(current - transientRetentionDays * 86400000).toISOString();
@@ -10,7 +11,7 @@ export const transientCutoff = (current = Date.now()) => new Date(current - tran
 export function pruneTransientData(db, current = Date.now()) {
   const cutoff = transientCutoff(current);
   return transaction(db, () => {
-    const messages = db.prepare("DELETE FROM bank_messages WHERE status NOT IN ('matched','verification') AND received_at<=?").run(cutoff).changes;
+    const messages = db.prepare(`DELETE FROM bank_messages WHERE status NOT IN (${sqlList(BANK_RETAINED)}) AND received_at<=?`).run(cutoff).changes;
     const donations = db.prepare("DELETE FROM donations WHERE status='pending' AND created_at<=? AND NOT EXISTS (SELECT 1 FROM bank_messages b WHERE b.donation_id=donations.id)").run(cutoff).changes;
     db.prepare('DELETE FROM push_outbox WHERE created_at<=?').run(current - 3600000);
     db.prepare('UPDATE users SET mobywatel_code=NULL,mobywatel_manual_code=NULL,mobywatel_code_expires_at=NULL WHERE mobywatel_code_expires_at<=?').run(current);

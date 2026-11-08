@@ -35,38 +35,45 @@ const demoDialog = document.getElementById('demo-dialog');
 document.querySelector('[data-demo-payment]')?.addEventListener('click', () => demoDialog.showModal());
 for (const button of document.querySelectorAll('[data-close-dialog]')) button.addEventListener('click', () => button.closest('dialog').close());
 demoDialog?.addEventListener('click', event => { if(event.target===demoDialog) { const rect=demoDialog.getBoundingClientRect(); if(event.clientX<rect.left || event.clientX>rect.right || event.clientY<rect.top || event.clientY>rect.bottom) demoDialog.close(); } });
+// One polling loop for every page that waits for the server (bank test, payment, mObywatel code). It is a small state
+// machine, so the pages cannot disagree about pausing, backing off or resuming:
+//   waiting ──timer / tab visible / poke──▶ checking ──▶ waiting      (a failure widens the delay)
+//   waiting ──pagehide──▶ suspended ──pageshow from the back/forward cache──▶ checking
+//   checking ──check() returns 'done'──▶ done                          (final: no timer, no further checks)
+// A hidden tab never calls the server: it only re-arms a slow timer and checks the moment it becomes visible again.
+const createPoller = ({ check, first, delay, hiddenDelay = 15000, giveUpAfter = Infinity, onFailure }) => {
+  const startedAt = Date.now();
+  let state = 'waiting', timer = 0, failures = 0;
+  const arm = ms => { clearTimeout(timer); if (state === 'waiting' && Date.now() - startedAt < giveUpAfter) timer = setTimeout(tick, document.hidden ? hiddenDelay : ms); };
+  const tick = () => document.hidden ? arm(hiddenDelay) : run();
+  async function run(manual = false) {
+    if (state !== 'waiting') return;
+    state = 'checking'; clearTimeout(timer);
+    try { if (await check(manual) === 'done') state = 'done'; failures = 0; }
+    catch { failures++; onFailure?.(manual); }
+    finally { if (state === 'checking') state = 'waiting'; arm(delay({ failures, elapsed: Date.now() - startedAt })); }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && state === 'waiting') void run(); });
+  window.addEventListener('pagehide', () => { if (state === 'waiting') { clearTimeout(timer); state = 'suspended'; } });
+  window.addEventListener('pageshow', event => { if (event.persisted && state === 'suspended') { state = 'waiting'; void run(); } });
+  arm(first);
+  return { run, get state() { return state; } };
+};
 const payment = document.querySelector('[data-payment-id]');
 const bankVerification = document.querySelector('[data-bank-verification]');
-if (bankVerification) {
-  let timer, running = false, stopped = false, paused = false, failures = 0;
-  async function checkBankVerification() {
-    if (running || stopped || paused) return;
-    if (document.hidden) { timer = setTimeout(checkBankVerification, 15000); return; }
-    running = true;
-    try {
-      const response = await fetch('/api/weryfikacja/status', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-      if (response.status === 401) { stopped = true; return; }
-      if (!response.ok) throw new Error('Request failed');
-      const result = await response.json(); failures = 0;
-      if (result.notificationSeen || result.status !== 'pending' || result.startedAt !== bankVerification.dataset.startedAt) {
-        stopped = true;
-        window.location.reload();
-      }
-    } catch { failures++; }
-    finally {
-      running = false;
-      if (!stopped && !paused) timer = setTimeout(checkBankVerification, Math.min(60000, 5000 * (1 + failures)));
-    }
-  }
-  timer = setTimeout(checkBankVerification, 5000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); return checkBankVerification(); } });
-  window.addEventListener('pagehide', () => { paused = true; clearTimeout(timer); });
-  window.addEventListener('pageshow', event => { if (event.persisted) { paused = false; return checkBankVerification(); } });
-}
+if (bankVerification) createPoller({
+  first: 5000, delay: ({ failures }) => Math.min(60000, 5000 * (1 + failures)),
+  check: async () => {
+    const response = await fetch('/api/weryfikacja/status', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (response.status === 401) return 'done';
+    if (!response.ok) throw new Error('Request failed');
+    const result = await response.json();
+    if (result.notificationSeen || result.status !== 'pending' || result.startedAt !== bankVerification.dataset.startedAt) { window.location.reload(); return 'done'; }
+  },
+});
 if (payment) {
   const status = document.getElementById('payment-status'), button = document.getElementById('check-payment');
-  const startedAt = Date.now();
-  let timer, failures = 0, running = false, confirmed = status.dataset.initialStatus === 'confirmed';
+  let confirmed = status.dataset.initialStatus === 'confirmed';
   const svg = (name, attributes = {}) => { const node = document.createElementNS('http://www.w3.org/2000/svg', name); for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value); return node; };
   const checkmark = () => { const icon = svg('svg', { viewBox: '0 0 52 52', 'aria-hidden': 'true', class: 'check-draw' }); icon.append(svg('circle', { cx: 26, cy: 26, r: 24, class: 'check-circle' }), svg('path', { d: 'M15 27l8 8 15-17', class: 'check-tick' })); return icon; };
   const confetti = () => {
@@ -107,35 +114,32 @@ if (payment) {
     close.focus({ preventScroll: true });
   };
   const markConfirmed = (amount, celebrate) => {
-    confirmed = true; clearTimeout(timer); status.classList.add('confirmed');
+    confirmed = true; status.classList.add('confirmed');
     status.querySelector('.status-icon').replaceChildren(checkmark());
     document.getElementById('status-title').textContent = 'Dziękujemy! Wpłata potwierdzona.';
     document.getElementById('status-description').textContent = 'Twój dobry gest jest już na zbiórce.';
     button.textContent = 'Wpłata potwierdzona ✓'; button.disabled = true;
     if (celebrate) { confetti(); thankYou(amount); }
   };
-  // Poll quickly right after the transfer, then back off. A hidden tab pauses and re-checks the moment it is visible again.
-  const delay = () => { const elapsed = Date.now() - startedAt, base = elapsed < 120000 ? 3000 : elapsed < 600000 ? 8000 : 20000; return Math.min(60000, base * (1 + failures)); };
-  const schedule = () => { clearTimeout(timer); if (!confirmed && Date.now() - startedAt < 4 * 3600000) timer = setTimeout(() => (document.hidden ? schedule() : check()), document.hidden ? 30000 : delay()); };
-  async function check(manual = false) {
-    if (running || confirmed) return;
-    running = true; button.disabled = true;
+  // Poll quickly right after the transfer, then back off; stop trying after four hours (the button still works).
+  const checkPayment = async manual => {
+    button.disabled = true;
     try {
       const response = await fetch(`/api/wplaty/${encodeURIComponent(payment.dataset.paymentId)}`, { cache: 'no-store' });
       if (!response.ok) throw new Error('Request failed');
-      const result = await response.json(); failures = 0;
-      if (result.status === 'confirmed') markConfirmed(result.amount, true);
-      else if (manual) toast('Powiadomienie bankowe jeszcze nie dotarło. Sprawdź ponownie później.');
-    } catch {
-      failures++; if (manual) toast('Nie udało się sprawdzić statusu. Spróbuj ponownie.');
-    } finally { running = false; button.disabled = confirmed; schedule(); }
-  }
+      const result = await response.json();
+      if (result.status === 'confirmed') { markConfirmed(result.amount, true); return 'done'; }
+      if (manual) toast('Powiadomienie bankowe jeszcze nie dotarło. Sprawdź ponownie później.');
+    } finally { button.disabled = confirmed; }
+  };
+  const poll = confirmed ? null : createPoller({
+    check: checkPayment, first: 3000, hiddenDelay: 30000, giveUpAfter: 4 * 3600000,
+    delay: ({ failures, elapsed }) => Math.min(60000, (elapsed < 120000 ? 3000 : elapsed < 600000 ? 8000 : 20000) * (1 + failures)),
+    onFailure: manual => { if (manual) toast('Nie udało się sprawdzić statusu. Spróbuj ponownie.'); },
+  });
   button.disabled = confirmed;
   if (confirmed) status.querySelector('.status-icon').replaceChildren(checkmark());
-  button.addEventListener('click', () => void check(true));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && !confirmed) { clearTimeout(timer); void check(); } });
-  if (!confirmed) timer = setTimeout(() => check(), 3000);
-  window.addEventListener('pagehide', () => clearTimeout(timer));
+  button.addEventListener('click', () => void poll?.run(true));
 }
 
 const mobywatel = document.querySelector('[data-mobywatel]');
@@ -148,16 +152,16 @@ if (mobywatel) {
     if (!left) window.location.reload();
   };
   if (deadline) { tick(); setInterval(tick, 1000); }
-  const poll = async () => {
-    if (document.hidden) return;
-    try {
+  createPoller({
+    first: 5000, hiddenDelay: 5000, delay: ({ failures }) => Math.min(60000, 5000 * (1 + failures)),
+    check: async () => {
       const response = await fetch('/api/weryfikacja/status', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-      if (!response.ok) return;
+      if (response.status === 401) return 'done';
+      if (!response.ok) throw new Error('Request failed');
       const result = await response.json();
-      if (String(result.mobywatelExpiresAt || '') !== shownExpiry || result.status !== 'pending') window.location.reload();
-    } catch { /* The next poll retries. */ }
-  };
-  setInterval(poll, 5000);
+      if (String(result.mobywatelExpiresAt || '') !== shownExpiry || result.status !== 'pending') { window.location.reload(); return 'done'; }
+    },
+  });
 }
 
 const decodeQrImage = async blob => {

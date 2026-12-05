@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
 import { setup,addUser,addCampaign,addDonation,csrf,login,iban,enableMfa } from './helpers.js';
-import { token,hash } from '../src/domain.js';
+import { token,hash,notificationAddress } from '../src/domain.js';
 import { ingestAuthenticatedMail } from '../src/bank.js';
 
 test('public pages render, errors stay escaped and responses have protective headers',async()=>{
@@ -92,6 +92,56 @@ test('publishing requires verified organizer and explicit operator review; editi
  assert.equal((await request(app).get(`/zbiorka/${campaign.slug}`)).status,200);
  assert.equal((await agent.post(`/panel/zbiorki/${campaign.id}/edytuj`).type('form').send({...body,action:'draft'})).status,302);
  assert.equal(db.prepare('SELECT status FROM campaigns').get().status,'draft');db.close();
+});
+test('a verified organizer can add another active campaign on the same BLIK number', async t => {
+  const { app, db, config } = setup();
+  t.after(() => db.close());
+  const owner = await addUser(db);
+  const first = addCampaign(db, owner);
+  const admin = enableMfa(db, await addUser(db, { role: 'admin' }));
+  const organizer = request.agent(app);
+  const organizerCsrf = await login(organizer, owner);
+  const dashboard = await organizer.get('/panel');
+  assert.match(dashboard.text, /href="\/panel\/nowa-zbiorka">Dodaj kolejną zbiórkę/);
+
+  const title = 'Pomagamy wyposażyć świetlicę';
+  await organizer.post('/panel/nowa-zbiorka').type('form').send({
+    _csrf: organizerCsrf, title, action: 'submit', goal: '1000', category: 'spolecznosc',
+    summary: 'Zbieramy środki na wyposażenie świetlicy dla dzieci.',
+    story: 'Chcemy kupić stoły i krzesła do świetlicy, aby dzieci z naszej okolicy miały miejsce do nauki i zabawy po lekcjach.',
+    location: 'Warszawa', cover: 'community',
+  }).expect(302).expect('Location', '/panel?notice=submitted');
+  const second = db.prepare('SELECT * FROM campaigns WHERE owner_id=? AND title=?').get(owner.id, title);
+  assert.equal(second.status, 'pending');
+
+  const operator = request.agent(app);
+  const adminCsrf = await login(operator, admin);
+  await operator.post(`/admin/zbiorka/${second.id}`).type('form').send({ _csrf: adminCsrf, action: 'publish' }).expect(302);
+
+  const donor = request.agent(app);
+  const donorCsrf = await csrf(donor, `/zbiorka/${first.slug}`);
+  for (const campaign of [first, second]) {
+    const response = await donor.post(`/zbiorka/${campaign.slug}/wesprzyj`).type('form').send({ _csrf: donorCsrf, amount: '50' }).expect(302);
+    const payment = await donor.get(response.headers.location).expect(200);
+    assert.ok(payment.text.includes(`data-copy="${owner.phone}"`));
+  }
+
+  const readDonation = db.prepare('SELECT * FROM donations WHERE campaign_id=?');
+  const firstDonation = readDonation.get(first.id);
+  const secondDonation = readDonation.get(second.id);
+  assert.notEqual(firstDonation.code, secondDonation.code);
+
+  const confirm = donation => ingestAuthenticatedMail(db, config, {
+    fingerprint: crypto.randomUUID(), recipient: notificationAddress(owner, config),
+    subject: 'Uznanie rachunku 96...0001 kwotą 50,00 PLN',
+    body: `Uznanie kwotą 50,00 PLN\nNadawca: TEST\nTytuł zlecenia: ${donation.code}\n`,
+    date: new Date().toISOString(),
+  });
+  assert.equal(confirm(secondDonation), 'matched');
+  assert.equal(readDonation.get(first.id).status, 'pending');
+  assert.equal(readDonation.get(second.id).status, 'confirmed');
+  assert.equal(confirm(firstDonation), 'matched');
+  assert.equal(readDonation.get(first.id).status, 'confirmed');
 });
 test('donation intent is pending; exact settlement is exclusively a bank-mail operation',async()=>{
  const {app,db}=setup();const owner=await addUser(db),campaign=addCampaign(db,owner),agent=request.agent(app);

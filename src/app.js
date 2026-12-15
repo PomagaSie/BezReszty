@@ -18,6 +18,7 @@ import { authenticateBankMail, ingestAuthenticatedMail } from './bank.js';
 import { recordRejectedBankMail, preserveQuarantinedBankMail } from './bank-quarantine.js';
 import { transientCutoff } from './retention.js';
 import { createPush, queueAdminPush, PushError } from './push.js';
+import { createMailQueue, queueMail, queueAdminMail } from './notify-mail.js';
 import { campaign as campaignFlow, organizer as organizerFlow, organizerDecisions, campaignLabels, acceptsDonations, acceptsDonationsSql, CAMPAIGN_PUBLIC, CAMPAIGN_LIVE, BANK_OWNER_VISIBLE_REASONS, sqlList, verificationBlockers, verificationBlockerLabels, canStartBankTest } from './states.js';
 
 export { verificationCode } from './domain.js';
@@ -43,7 +44,12 @@ const assetVersion = (() => {
 const asset = path => `${path}?v=${assetVersion}`;
 // Stories are stored as sanitised HTML; campaigns created before rich text keep their plain text and are shown as paragraphs.
 const storyHtml = campaign => campaign.story_format === 'html' ? campaign.story : textToHtml(campaign.story);
-export function createApp({ config, db, sendMail = createMailer(config, db), push = createPush(config, db) }) {
+const organizerDecisionMail = {
+  verify: { kind: 'organizer', subject: 'Twoje konto organizatora jest zweryfikowane', body: 'Operator zakończył weryfikację. Możesz zgłaszać zbiórki do publikacji.', url: '/panel' },
+  reject: { kind: 'organizer', subject: 'Weryfikacja wymaga poprawy', body: 'Operator odrzucił zgłoszenie weryfikacji. Uwagi znajdziesz w panelu.', url: '/panel' },
+  suspend: { kind: 'organizer', subject: 'Konto organizatora zostało wstrzymane', body: 'Operator wstrzymał Twoje konto organizatora; Twoje aktywne zbiórki zostały zamknięte. Szczegóły znajdziesz w panelu.', url: '/panel' },
+};
+export function createApp({ config, db, sendMail = createMailer(config, db), push = createPush(config, db), mailQueue = createMailQueue(config, db) }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy);
@@ -74,7 +80,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
     } else {
       const outcome = ingestAuthenticatedMail(db, config, event);
       if (outcome === 'quarantined') preserveQuarantinedBankMail(db, config, req.body);
-      else if (outcome === 'matched') push.kick();
+      else if (outcome === 'matched') { push.kick(); mailQueue.kick(); }
     }
     res.sendStatus(204);
   });
@@ -359,6 +365,11 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
     try { push.subscribe(req.user.id, req.body); push.kick(); res.status(201).json({ ok: true }); }
     catch (error) { if (error instanceof PushError) return res.status(422).json({ error: error.message }); throw error; }
   });
+  app.post('/panel/powiadomienia-email', requireUser, limiter('mail-notify-toggle', 20, 15 * 60000, req => req.user.id), (req, res) => {
+    if (config.demo) return res.sendStatus(403);
+    db.prepare('UPDATE users SET notify_email=? WHERE id=?').run(req.body.enabled === '1' ? 1 : 0, req.user.id);
+    res.redirect(req.user.role === 'admin' ? '/admin' : '/panel');
+  });
   app.post('/api/push/status', requireUserApi, readLimit, (req, res) => res.set('Cache-Control', 'no-store').json({ subscribed: push.isSubscribed(req.user.id, req.body?.endpoint) }));
   app.post('/api/push/unsubscribe', requireUserApi, pushLimit, (req, res) => res.set('Cache-Control', 'no-store').json({ removed: push.unsubscribe(req.user.id, req.body?.endpoint) }));
   app.post('/panel/weryfikacja', requireUser, limiter('bank-submit-user', 10, 15 * 60000, req => req.user.id), (req, res) => {
@@ -368,6 +379,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
       const data = bankSchema.parse(req.body);
       db.prepare("UPDATE users SET name=?,phone=?,iban=?,verification_status='pending',verification_note='',bank_notification_seen=0,verification_code=NULL,verification_started_at=NULL,phone_identity_confirmed_at=NULL,mobywatel_code=NULL,mobywatel_code_expires_at=NULL,mobywatel_manual_code=NULL,submitted_at=? WHERE id=?").run(data.name, data.phone, data.iban, now(), req.user.id);
       audit(db, req.user.id, 'verification_submitted', req.user.id);
+      queueAdminMail(db, { kind: 'organizer', subject: 'Organizator czeka na weryfikację', body: `${data.name} (${req.user.email}) przesłał(a) dane rachunku do weryfikacji.`, url: '/admin' }); mailQueue.kick();
       res.redirect('/panel?notice=bank-sent');
     } catch (error) { formError(res, 'bank', error, { values: req.body }); }
   });
@@ -438,7 +450,7 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
         db.prepare("INSERT INTO campaigns(id,owner_id,slug,title,summary,story,story_format,category,location,cover,cover_media_id,goal,deadline,status,created_at,updated_at) VALUES (?,?,?,?,?,?,'html',?,?,?,?,?,?,?,?,?)").run(campaignId, req.user.id, `${slugify(data.title)}-${token(3)}`, data.title, data.summary, story.html, data.category, data.location, cover, coverMediaId, data.goal, data.deadline || null, status, now(), now());
       }
       audit(db, req.user.id, `campaign_${status}`, campaignId);
-      if (newlySubmitted) { queueAdminPush(db, { kind: 'campaign', title: 'Zbiórka czeka na akceptację', body: `„${data.title}” — ${req.user.name}`, url: '/admin' }); push.kick(); }
+      if (newlySubmitted) { queueAdminPush(db, { kind: 'campaign', title: 'Zbiórka czeka na akceptację', body: `„${data.title}” — ${req.user.name}`, url: '/admin' }); push.kick(); queueAdminMail(db, { kind: 'campaign', subject: 'Zbiórka czeka na akceptację', body: `Zbiórka „${data.title}” (${req.user.name}) została zgłoszona do akceptacji.`, url: '/admin' }); mailQueue.kick(); }
       res.redirect(`/panel?notice=${status === 'pending' ? 'submitted' : 'saved'}`);
     } catch (error) { formError(res, 'editor', error, { campaign, values: { ...req.body, story: sanitizeStory(req.body.story, { mediaAllowed: mediaId => MEDIA_ID.test(mediaId) && Boolean(db.prepare('SELECT 1 FROM media WHERE id=? AND owner_id=?').get(mediaId, req.user.id)) }).html } }); }
   }
@@ -515,7 +527,9 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
       // A suspended or refused organizer must not keep campaigns in front of donors or the operator.
       if (decision !== 'verified') db.prepare(`UPDATE campaigns SET status='closed',updated_at=? WHERE owner_id=? AND status IN (${sqlList(CAMPAIGN_LIVE)})`).run(now(), user.id);
       audit(db, req.user.id, `organizer_${action}`, user.id, note);
+      queueMail(db, user.id, organizerDecisionMail[action]);
     });
+    mailQueue.kick();
     res.redirect('/admin');
   });
   app.post('/admin/organizator/:id/potwierdzenie-telefoniczne', requireAdmin, (req, res) => {
@@ -551,7 +565,14 @@ export function createApp({ config, db, sendMail = createMailer(config, db), pus
     const target = req.body.action === 'publish' ? 'published' : req.body.action === 'reject' ? 'rejected' : null;
     if (!campaign || !target || !campaignFlow.can(campaign.status, target)) return res.sendStatus(409);
     if (target === 'published' && campaign.verification_status !== 'verified') return res.sendStatus(409);
-    transaction(db, () => { if (moveCampaign(db, campaign.id, target)) audit(db, req.user.id, `campaign_${req.body.action}`, campaign.id); });
+    transaction(db, () => {
+      if (!moveCampaign(db, campaign.id, target)) return;
+      audit(db, req.user.id, `campaign_${req.body.action}`, campaign.id);
+      queueMail(db, campaign.owner_id, target === 'published'
+        ? { kind: 'campaign', subject: 'Twoja zbiórka jest opublikowana', body: `Zbiórka „${campaign.title}” została zaakceptowana i jest widoczna dla wpłacających.`, url: '/panel' }
+        : { kind: 'campaign', subject: 'Zbiórka wymaga poprawek', body: `Zbiórka „${campaign.title}” wróciła do poprawy. Zajrzyj do panelu, popraw opis i zgłoś ją ponownie.`, url: '/panel' });
+    });
+    mailQueue.kick();
     res.redirect('/admin');
   });
   app.use((req, res) => res.status(404).render('error', { title: 'Ta strona gdzieś się zapodziała', message: 'Sprawdź adres lub wróć do zbiórek.' }));

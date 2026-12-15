@@ -97,6 +97,12 @@ export function openDatabase(path) {
     );
     CREATE INDEX IF NOT EXISTS push_outbox_due ON push_outbox(next_attempt_at);
     CREATE INDEX IF NOT EXISTS push_outbox_subscription ON push_outbox(subscription_id);
+    CREATE TABLE IF NOT EXISTS mail_outbox (
+      id INTEGER PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS mail_outbox_due ON mail_outbox(next_attempt_at);
   `);
   transaction(db, () => {
     const userColumns = new Set(db.prepare('PRAGMA table_info(users)').all().map(column => column.name));
@@ -110,6 +116,7 @@ export function openDatabase(path) {
     if (!userColumns.has('mfa_secret')) db.exec('ALTER TABLE users ADD COLUMN mfa_secret TEXT');
     if (!userColumns.has('mfa_last_step')) db.exec('ALTER TABLE users ADD COLUMN mfa_last_step INTEGER');
     if (!userColumns.has('terms_version')) db.exec('ALTER TABLE users ADD COLUMN terms_version TEXT');
+    if (!userColumns.has('notify_email')) db.exec('ALTER TABLE users ADD COLUMN notify_email INTEGER NOT NULL DEFAULT 1');
     if (!userColumns.has('terms_accepted_at')) db.exec('ALTER TABLE users ADD COLUMN terms_accepted_at TEXT');
     const donationColumns = new Set(db.prepare('PRAGMA table_info(donations)').all().map(column => column.name));
     if (!donationColumns.has('publication_consent_at')) db.exec('ALTER TABLE donations ADD COLUMN publication_consent_at TEXT');

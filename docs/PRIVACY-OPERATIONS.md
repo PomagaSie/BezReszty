@@ -49,3 +49,9 @@ Potwierdź zakres umów powierzenia i lokalizacje danych u dostawców hostingu, 
 Przy zmianie polityki zachowaj poprzednią wersję (historia Git), ustaw nową datę w `config.legalVersion` i poinformuj użytkowników zgodnie z regulaminem. Nie zmieniaj celu przetwarzania ani nie rozszerzaj publikacji danych wyłącznie przez edycję tekstu polityki. Polityka BezReszty nie zastępuje polityki aplikacji, na którą prowadzona jest zbiórka.
 
 Podstawy przygotowania: RODO, w szczególności art. 5, 6, 12–14, 15–22, 28 i rozdział V; art. 118 i następne Kodeksu cywilnego; zasady świadczenia usług drogą elektroniczną i, w zakresie mającym zastosowanie, DSA. Status operatora jest opisany zgodnie z jego deklaracją; nie dodawaj fikcyjnej firmy, adresu ulicznego ani numerów rejestrowych.
+
+## Powiadomienia e-mail
+
+- Zdarzenia (potwierdzona wpłata, zgłoszona zbiórka, zgłoszenie weryfikacji organizatora oraz decyzje operatora) zapisują wiersz w `mail_outbox` w tej samej transakcji co zmiana. Wiadomości wysyła proces serwera (po żądaniu i co 15 s) przez ten sam SMTP lub relay co wiadomości z linkami; wiadomość nie ma własnej konfiguracji.
+- Adresatem jest tylko potwierdzony adres konta z włączonym przełącznikiem `users.notify_email` (domyślnie włączony). Wyłączenie lub utrata potwierdzenia adresu usuwa wiadomości czekające w kolejce.
+- Błąd wysyłki jest ponawiany z narastającym odstępem (1, 2, 4… min, maks. 30 min, 6 prób). `mail_outbox` jest czyszczona po wysłaniu i najpóźniej po 24 godzinach. W treści nie umieszczaj podpisu ani komentarza wpłacającego.

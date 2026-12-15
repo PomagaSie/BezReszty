@@ -6,6 +6,7 @@ import { signedMultipartSource } from './shared/bank-mail-mime.js';
 import { verificationCode, accountMatches, toCents, hash, titleHasCode, money } from './domain.js';
 import { now, transaction, audit } from './db.js';
 import { queuePush } from './push.js';
+import { queueMail } from './notify-mail.js';
 import { donation as donationFlow } from './states.js';
 
 const clean = text => text.replace(/<[^>]*>/g, '').replace(/&nbsp;|&#160;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').trim();
@@ -119,6 +120,7 @@ export function ingestAuthenticatedMail(db, config, event, { reprocessQuarantine
         audit(db, null, 'donation_confirmed', donation.id);
         // Written in this transaction, delivered by the server process; no donor name or message ever goes into a notification.
         queuePush(db, owner.id, { kind: 'donation', title: `Nowa wpłata: ${money(donation.amount)}`, body: `Zbiórka „${donation.campaign_title}”`, url: '/panel' });
+        queueMail(db, owner.id, { kind: 'donation', subject: `Nowa wpłata: ${money(donation.amount)}`, body: `Na Twoją zbiórkę „${donation.campaign_title}” wpłynęła potwierdzona wpłata: ${money(donation.amount)}. Dane wpłacającego zobaczysz w panelu, nie podajemy ich w wiadomości.`, url: '/panel' });
       }
     }
     db.prepare('INSERT INTO bank_messages(id,fingerprint,owner_id,amount,title,account_mask,donation_id,status,reason,received_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(randomUUID(), event.fingerprint, owner?.id || null, parsed?.amount || null, parsed?.title || null, parsed?.accountMask || null, donationId, outcome, reason, now());

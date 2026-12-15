@@ -1,0 +1,4 @@
+<section class="push-card"><div><span class="eyebrow">POWIADOMIENIA E-MAIL</span><h2>Wiadomości o ważnych zdarzeniach</h2>
+<p class="muted"><% if (user.role === 'admin') { %>Dostaniesz e-mail, gdy zbiórka lub organizator czeka na Twoją decyzję<% } else { %>Dostaniesz e-mail o każdej nowej wpłacie na Twoją zbiórkę oraz o decyzjach operatora<% } %>, na adres <strong><%= user.email %></strong>. Wiadomość nie zawiera imienia ani komentarza wpłacającego.<% if (!user.email_verified) { %> Najpierw potwierdź adres e-mail.<% } %></p></div>
+<form action="/panel/powiadomienia-email" method="post"><input type="hidden" name="_csrf" value="<%= csrf %>"><input type="hidden" name="enabled" value="<%= user.notify_email ? '0' : '1' %>"><button class="button secondary" type="submit"><%= user.notify_email ? 'Wyłącz powiadomienia e-mail' : 'Włącz powiadomienia e-mail' %></button></form>
+</section>

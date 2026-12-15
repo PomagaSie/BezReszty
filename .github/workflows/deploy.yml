@@ -56,15 +56,49 @@ jobs:
             echo "::error title=SSH do $user@$host:$port nie działa::$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-600) — known_hosts musi zawierać wpis [$host]:$port"
             exit 1
           fi
-      - name: Deploy
+      - name: Verify sources and run tests before deploying
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error title=Brudne drzewo git::Wdrożenie wymaga czystego repozytorium."
+            git status --short
+            exit 1
+          fi
+          npm run check
+          npm test
+      - name: Install Ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install --quiet ansible-core
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+      # Server half: release archive -> docker compose on the server (secrets stay in /etc/bezreszty/runtime.env).
+      - name: Deploy the application to the server (Ansible)
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/deploy/ansible/ansible.cfg
+          CYTRUS_API_TOKEN: ${{ secrets.CYTRUS_API_TOKEN }}
+        run: |
+          set -o pipefail
+          if ! ansible-playbook -i deploy/ansible/inventory.ini deploy/ansible/playbooks/deploy.yml 2>&1 | tee "$RUNNER_TEMP/ansible.log"; then
+            echo "::error title=Wdrożenie na serwer nie powiodło się::$(grep -v '^\s*$' "$RUNNER_TEMP/ansible.log" | tail -n 12 | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+      # Cloudflare half: DNS, redirects, Email Routing and the bank-mail Worker (needs the app already serving).
+      - name: Configure Cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CYTRUS_IPV4: ${{ secrets.CYTRUS_IPV4 }}
-          CYTRUS_API_TOKEN: ${{ secrets.CYTRUS_API_TOKEN }}
         run: |
           set -o pipefail
-          if ! node scripts/deploy.mjs 2>&1 | tee "$RUNNER_TEMP/deploy.log"; then
-            echo "::error title=Wdrożenie nie powiodło się::$(grep -v '^\s*$' "$RUNNER_TEMP/deploy.log" | tail -n 12 | tr '\n' ' ' | cut -c1-900)"
+          if ! node scripts/deploy-cloudflare.mjs 2>&1 | tee "$RUNNER_TEMP/cloudflare.log"; then
+            echo "::error title=Konfiguracja Cloudflare nie powiodła się::$(grep -v '^\s*$' "$RUNNER_TEMP/cloudflare.log" | tail -n 12 | tr '\n' ' ' | cut -c1-900)"
             exit 1
           fi
+      - name: Check the public /healthz
+        run: |
+          domain=$(node -p "require('./deploy/production.json').domain")
+          if ! curl --fail --silent --show-error --max-time 20 --retry 6 --retry-delay 10 --retry-all-errors "https://$domain/healthz"; then
+            echo "::error title=Publiczna kontrola zdrowia nie powiodła się::https://$domain/healthz nie odpowiada poprawnie."
+            exit 1
+          fi
+          echo
+          echo "Wdrożono $(git rev-parse --short=12 HEAD): https://$domain"

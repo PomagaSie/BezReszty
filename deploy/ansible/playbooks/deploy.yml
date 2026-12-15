@@ -1,0 +1,115 @@
+---
+# Server half of the BezReszty deployment: ships a git archive of HEAD to the server and (re)starts the container with
+# docker compose. Secrets never leave the server (/etc/bezreszty/runtime.env is only referenced, never read).
+# The Cloudflare half (DNS, redirects, Email Routing, Worker) is scripts/deploy-cloudflare.mjs and runs afterwards.
+#
+#   ansible-playbook -i deploy/ansible/inventory.ini deploy/ansible/playbooks/deploy.yml
+#
+# Required environment (kept out of argv): CYTRUS_API_TOKEN. Target host, paths and ports come from deploy/production.json.
+
+- name: Prepare the release on the control node
+  hosts: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}/../../.."
+    production: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../production.json') | from_json }}"
+    cytrus_api_token: "{{ lookup('ansible.builtin.env', 'CYTRUS_API_TOKEN') }}"
+  tasks:
+    - name: Validate deployment configuration
+      ansible.builtin.assert:
+        that:
+          - production.host is match('^[A-Za-z0-9._-]+$')
+          - production.user is match('^[A-Za-z0-9._-]+$')
+          - production.port is integer
+          - production.domain is match('^[A-Za-z0-9._-]+$')
+          - production.root is match('^/[A-Za-z0-9_./-]+$')
+          - production.envFile is match('^/[A-Za-z0-9_./-]+$')
+          - production.cytrus.ipv6 is match('^[0-9a-fA-F:]+$')
+          - production.cytrus.port is integer
+          - production.cytrus.port >= 1024
+          - production.cytrus.port <= 65535
+          - cytrus_api_token | length > 0
+        fail_msg: >-
+          Invalid deploy/production.json, or CYTRUS_API_TOKEN is not set (the Mikrus API key used to confirm
+          that the domain is registered in Cytrus).
+        quiet: true
+
+    - name: Read the working tree state
+      ansible.builtin.command: git status --porcelain
+      args:
+        chdir: "{{ repo_root }}"
+      register: git_status
+      changed_when: false
+
+    - name: Require a clean repository
+      ansible.builtin.assert:
+        that: git_status.stdout | trim | length == 0
+        fail_msg: Deployment requires a clean repository with committed changes.
+        quiet: true
+
+    - name: Resolve the commit to deploy
+      ansible.builtin.command: git rev-parse HEAD
+      args:
+        chdir: "{{ repo_root }}"
+      register: git_head
+      changed_when: false
+
+    - name: Validate the commit id
+      ansible.builtin.assert:
+        that: git_head.stdout is match('^[a-f0-9]{40}$')
+        fail_msg: Invalid commit.
+        quiet: true
+
+    # Same guard as the other Cytrus apps (cargo.mleczki.pl): the domain must already be registered for this server.
+    # Done before anything is changed, so a missing registration never replaces a working container.
+    - name: Read the domains registered in Cytrus
+      ansible.builtin.uri:
+        url: https://api.mikr.us/domain
+        method: POST
+        body_format: form-urlencoded
+        body:
+          srv: "{{ production.host.split('.')[0] }}"
+          key: "{{ cytrus_api_token }}"
+        status_code: 200
+        timeout: 20
+      register: cytrus_domains
+      no_log: true
+
+    - name: Require the application domain in Cytrus
+      ansible.builtin.assert:
+        that: production.domain in (cytrus_domains.json | map(attribute='name') | list)
+        fail_msg: >-
+          Domain {{ production.domain }} is not added in Cytrus (port {{ production.cytrus.port }}).
+          Registered: {{ cytrus_domains.json | map(attribute='name') | list | join(', ') | default('none', true) }}.
+        quiet: true
+
+    - name: Reserve a temporary file for the source archive
+      ansible.builtin.tempfile:
+        state: file
+        prefix: bezreszty-release-
+        suffix: .tar.gz
+      register: archive_file
+
+    # Only tracked files of HEAD: no working-tree files, .env, Git metadata or credentials.
+    - name: Archive the committed sources
+      ansible.builtin.command: "git archive --format=tar.gz --output {{ archive_file.path }} HEAD"
+      args:
+        chdir: "{{ repo_root }}"
+      changed_when: true
+
+    - name: Register the production server
+      ansible.builtin.add_host:
+        name: bezreszty-production
+        groups: production
+        ansible_host: "{{ production.host }}"
+        ansible_port: "{{ production.port }}"
+        ansible_user: "{{ production.user }}"
+        production: "{{ production }}"
+        release_sha: "{{ git_head.stdout }}"
+        release_archive: "{{ archive_file.path }}"
+
+- name: Deploy BezReszty to the server
+  hosts: production
+  gather_facts: false
+  roles:
+    - app_deploy

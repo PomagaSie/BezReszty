@@ -14,7 +14,7 @@ W produkcji BezReszty powiadomienia odbiera odseparowany Worker `bezreszty-bank-
 - Jedna reguła literalna `wplaty@bezreszty.org.pl` i aktywne subadresowanie obsługują `wplaty+<losowy-alias>@bezreszty.org.pl` każdego organizatora.
 - Worker przesyła do `POST /api/bank-mail` surowy RFC822 (do 256 KiB) z HMAC-SHA256 po `timestamp + "\n" + raw`. Nagłówki: `X-Bezreszty-Timestamp` i `X-Bezreszty-Signature`. Okno podpisu: 5 minut.
 - Aplikacja weryfikuje HMAC, a następnie niezależnie prawdziwy podpis DKIM banku i całą zgodność rachunku/referencji/kwoty. Samo wysłanie żądania przez Workera nie potwierdza wpłaty.
-- Konfiguracja, build, sekret HMAC i reguła Worker są częścią `scripts/deploy.mjs`. Sekret różni się od pozostałych aplikacji.
+- Konfiguracja, build, sekret HMAC i reguła Worker są częścią `scripts/deploy-cloudflare.mjs`. Sekret różni się od pozostałych aplikacji.
 - Worker nie loguje adresów, treści ani kwot. Błędna odpowiedź backendu powoduje błąd przetwarzania poczty; nie potwierdza doręczenia przed trwałym zapisem zdarzenia.
 
 Nadawca `no-reply@bezreszty.org.pl` jest odrębnym kontem **SMTP** na Outsiderze. Nie potrzebujemy skrzynki bankowych powiadomień, catch-all w IMAP ani dostępu do prywatnej poczty.

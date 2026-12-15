@@ -1,0 +1,90 @@
+---
+- name: Deploy the release
+  vars:
+    release_dir: "{{ production.root }}/releases/{{ release_sha }}"
+    app_container: bezreszty-app-1
+  block:
+    # The file is only checked for, never read: secrets stay on the server.
+    - name: Check that the protected runtime environment exists on the server
+      ansible.builtin.stat:
+        path: "{{ production.envFile }}"
+      register: runtime_env
+
+    - name: Require the runtime environment
+      ansible.builtin.assert:
+        that: runtime_env.stat.exists and runtime_env.stat.isreg
+        fail_msg: "Missing {{ production.envFile }} on the server."
+        quiet: true
+
+    - name: Create the release directory
+      ansible.builtin.file:
+        path: "{{ release_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Unpack the committed sources
+      ansible.builtin.unarchive:
+        src: "{{ release_archive }}"
+        dest: "{{ release_dir }}"
+
+    # The SQLite volume (app_data) is declared in compose.yaml and survives every deployment; `up` never removes volumes.
+    # Public information from deploy/production.json takes precedence over legacy values in runtime.env.
+    - name: Build and start the application container (waits for the image healthcheck)
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - --project-name
+          - bezreszty
+          - --env-file
+          - "{{ production.envFile }}"
+          - -f
+          - "{{ release_dir }}/compose.yaml"
+          - -f
+          - "{{ release_dir }}/deploy/compose.wanda.yaml"
+          - up
+          - -d
+          - --build
+          - --wait
+          - --wait-timeout
+          - "90"
+      environment: >-
+        {{
+          (production.publicInformation | default({})) | combine({
+            'BEZRESZTY_ENV_FILE': production.envFile,
+            'BEZRESZTY_RELEASE': release_sha,
+            'CYTRUS_IPV6': production.cytrus.ipv6,
+            'CYTRUS_PORT': production.cytrus.port | string
+          })
+        }}
+      changed_when: true
+
+    - name: Record the current release
+      ansible.builtin.copy:
+        content: "{{ release_sha }}\n"
+        dest: "{{ production.root }}/current-release"
+        mode: '0644'
+
+    - name: Confirm that the container reports healthy
+      ansible.builtin.command: "docker inspect --format '{% raw %}{{.State.Health.Status}}{% endraw %}' {{ app_container }}"
+      register: container_health
+      changed_when: false
+      retries: 10
+      delay: 3
+      until: container_health.stdout == 'healthy'
+
+    - name: Confirm that /healthz answers on the Cytrus address
+      ansible.builtin.uri:
+        url: "http://[{{ production.cytrus.ipv6 }}]:{{ production.cytrus.port }}/healthz"
+        status_code: 200
+        timeout: 10
+      register: healthz
+      retries: 10
+      delay: 3
+      until: healthz.status == 200
+  always:
+    - name: Remove the local source archive
+      ansible.builtin.file:
+        path: "{{ release_archive }}"
+        state: absent
+      delegate_to: localhost

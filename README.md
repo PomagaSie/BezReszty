@@ -167,17 +167,17 @@ Projekt jest niezależny od Alior Banku i operatora BLIK. Kod aplikacji i autors
 
 ## Wdrożenie na Wandę i automatyczna konfiguracja Workera
 
-Konfiguracja docelowa znajduje się w `deploy/production.json`. `node scripts/deploy.mjs` wymaga czystego repozytorium, dostępu SSH do wskazanego serwera i zalogowanego `cf` (lub ograniczonego tokena Cloudflare). Proces:
+Konfiguracja docelowa znajduje się w `deploy/production.json`. Wdrożenie ma dwie części: część serwerowa to playbook Ansible (`deploy/ansible/playbooks/deploy.yml`, rola `app_deploy`; wymaga czystego repozytorium, dostępu SSH do serwera i `CYTRUS_API_TOKEN`), część Cloudflare to `node scripts/deploy-cloudflare.mjs` (zalogowany `cf` lub ograniczony token Cloudflare, `CYTRUS_IPV4`). Workflow uruchamia je po kolei, a lokalnie wykonasz te same dwa polecenia po `npm run check && npm test`. Proces:
 
-1. Uruchamia testy, wysyła wyłącznie archiwum aktualnego commita.
-2. Buduje i uruchamia jeden kontener na Wandzie, zachowując wolumen SQLite.
-3. Ustawia dla hostname aplikacji i hostów z `redirectFrom` proxied rekord A na IPv4 Cytrusa (sekret `CYTRUS_IPV4`). Zastępuje wyłącznie CNAME dawnego tunelu (`migrateFromTunnelId`), innych rekordów nie rusza. Domena aplikacji musi być wcześniej dodana w panelu Cytrusa na port z `deploy/production.json`; skrypt sprawdza to na początku przez API Mikrusa (`CYTRUS_API_TOKEN`) i przerywa, zanim cokolwiek zmieni.
+1. Workflow sprawdza czyste drzewo git i uruchamia `npm run check` oraz `npm test`; Ansible wysyła wyłącznie archiwum aktualnego commita.
+2. Ansible buduje i uruchamia jeden kontener na Wandzie (`docker compose up --build --wait`), zachowując wolumen SQLite, i sprawdza `/healthz` na adresie Cytrusa.
+3. Ustawia dla hostname aplikacji i hostów z `redirectFrom` proxied rekord A na IPv4 Cytrusa (sekret `CYTRUS_IPV4`). Zastępuje wyłącznie CNAME dawnego tunelu (`migrateFromTunnelId`), innych rekordów nie rusza. Domena aplikacji musi być wcześniej dodana w panelu Cytrusa na port z `deploy/production.json`; playbook sprawdza to na samym początku przez API Mikrusa (`CYTRUS_API_TOKEN`) i przerywa, zanim cokolwiek zmieni.
    Hosty z `redirectFrom` (np. `www`) nie są dodawane w Cytrusie: skrypt dodaje w strefie regułę Redirect Rule (301, ze ścieżką i zapytaniem) na domenę główną. Istniejące reguły strefy zostają nietknięte, a istniejącej reguły o tym samym opisie skrypt nie zmienia. Jeśli token nie ma uprawnień do reguł, deploy kończy się ostrzeżeniem z treścią reguły do dodania ręcznie. Alias z innej strefy (`bezreszty.mleczki.pl`) konfigurujesz ręcznie, a aplikacja przekierowuje hosty z `LEGACY_DOMAINS` dodatkowo na poziomie aplikacji.
 4. Włącza routing tylko dla subdomeny BezReszty, zachowując MX domeny głównej.
 5. Buduje i wdraża **odrębnego** Workera `bezreszty-bank-mail`, podaje mu osobny sekret HMAC i tworzy regułę `wplaty@bezreszty.org.pl` (z subadresowaniem).
-6. Synchronizuje publiczne SPF/DKIM/DMARC z `deploy/mail-dns.json`, jeśli plik istnieje, i sprawdza publiczne `/healthz`.
+6. Synchronizuje publiczne SPF/DKIM/DMARC z `deploy/mail-dns.json`, jeśli plik istnieje. Na końcu workflow sprawdza publiczne `/healthz` (z ponowieniami).
 
-Sekrety pozostają w `/etc/bezreszty/runtime.env` (0600). Nie są w archiwum źródeł ani argumentach poleceń; plik sekretu Workera jest krótkotrwały i usuwany po wdrożeniu. Hasło SMTP nie jest resetowane w każdym deployu.
+Sekrety pozostają w `/etc/bezreszty/runtime.env` (0600). Ansible tylko sprawdza, że plik istnieje; nie czyta go. Sekrety nie są w archiwum źródeł ani argumentach poleceń (tokeny trafiają do Ansible przez zmienne środowiskowe); plik sekretu Workera jest krótkotrwały i usuwany po wdrożeniu. Hasło SMTP nie jest resetowane w każdym deployu.
 
 `deploy.yml` wykonuje ten sam proces automatycznie po każdym pushu na `main`, gdy przejdą „Application checks” (testy, audyt, build obrazu), a także ręcznie (Run workflow). Wymaga dedykowanego `DEPLOY_SSH_KEY`, zweryfikowanego `DEPLOY_SSH_KNOWN_HOSTS`, `CLOUDFLARE_API_TOKEN`, `CYTRUS_IPV4`, `CYTRUS_API_TOKEN` i zmiennej `CLOUDFLARE_ACCOUNT_ID`. Nie kopiuj osobistego klucza SSH do CI.
 

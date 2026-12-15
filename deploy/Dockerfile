@@ -11,5 +11,9 @@ COPY --chown=node:node scripts ./scripts
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+# A bash /dev/tcp probe instead of `node -e fetch(...)`: starting a second Node
+# process took 1.8-3.5 s on the server and tripped the timeout, flapping the
+# container to unhealthy although /healthz answers in <0.2 s.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000 && printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && read -r -t 4 s <&3 && [[ $s == *" 200 "* ]]'
 CMD ["node", "src/server.js"]

@@ -1,4 +1,5 @@
 import { createDeliver } from './email.js';
+import { renderMail } from './mail-template.js';
 
 // E-mail notifications for organizers and operators (new donation, campaign or organizer awaiting a decision, decisions).
 //
@@ -29,7 +30,13 @@ export function deliveryPlan(delivered, attempts) {
 
 export function composeMail(config, row) {
   const text = `${row.body}\n\nOtwórz: ${config.baseUrl}${row.url}\n\n— — —\nTo powiadomienie z BezReszty. Wyłączysz je w panelu (${config.baseUrl}${row.url.startsWith('/admin') ? '/admin' : '/panel'}), przełącznikiem „Powiadomienia e-mail”.`;
-  return { subject: `${row.subject} — BezReszty`, text };
+  const html = renderMail({
+    label: 'Powiadomienie', title: row.subject, body: row.body,
+    actionLabel: 'Otwórz w BezReszty', actionUrl: `${config.baseUrl}${row.url}`,
+    footer: 'To powiadomienie z BezReszty. Możesz je wyłączyć w panelu, przełącznikiem „Powiadomienia e-mail”.',
+    footerUrl: `${config.baseUrl}${row.url.startsWith('/admin') ? '/admin' : '/panel'}`,
+  });
+  return { subject: `${row.subject} — BezReszty`, text, html };
 }
 
 export function createMailQueue(config, db, { deliver = createDeliver(config) } = {}) {
@@ -43,8 +50,8 @@ export function createMailQueue(config, db, { deliver = createDeliver(config) } 
     for (const row of rows) {
       let ok = false;
       try {
-        const { subject, text } = composeMail(config, row);
-        await deliver({ to: row.email, toName: row.name, subject, text, idempotencyKey: `bezreszty-notify-${row.id}-${row.created_at}` });
+        const { subject, text, html } = composeMail(config, row);
+        await deliver({ to: row.email, toName: row.name, subject, text, html, idempotencyKey: `bezreszty-notify-${row.id}-${row.created_at}` });
         ok = true;
       } catch (error) { console.warn('Wysyłka powiadomienia e-mail nie powiodła się:', error.code || error.message); }
       const plan = deliveryPlan(ok, row.attempts);
